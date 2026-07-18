@@ -1,584 +1,73 @@
-import os
-import re
-import time
-import json
-import subprocess
-import urllib.request
-import urllib.parse
-import datetime
-from seleniumbase import SB
-
-# ============================================================
-#   ⚙️ 配置（从环境变量读取）
-# ============================================================
-
-_account   = os.environ.get("MAGMA_ACCOUNT", ",,,").split(",")
-USERNAME   = _account[0].strip() if len(_account) > 0 else ""
-PASSWORD   = _account[1].strip() if len(_account) > 1 else ""
-SERVER_ID  = _account[2].strip() if len(_account) > 2 else ""
-SERVER_NAME= _account[3].strip() if len(_account) > 3 else SERVER_ID
-
-LOCAL_PROXY = "http://127.0.0.1:8080"
-
-_tg_raw    = os.environ.get("TG_BOT", "")
-_tg        = [x.strip() for x in _tg_raw.split(",")] if _tg_raw else []
-TG_CHAT_ID = _tg[0] if len(_tg) >= 2 else ""
-TG_TOKEN   = _tg[1] if len(_tg) >= 2 else ""
-
-# ============================================================
-#   Turnstile JS 片段
-# ============================================================
-
-EXPAND_POPUP_JS = """
-(function() {
-    var turnstileInput = document.querySelector('input[name="cf-turnstile-response"]');
-    if (!turnstileInput) return;
-    var el = turnstileInput;
-    for (var i = 0; i < 20; i++) {
-        el = el.parentElement;
-        if (!el) break;
-        var style = window.getComputedStyle(el);
-        if (style.overflow === 'hidden' || style.overflowX === 'hidden' || style.overflowY === 'hidden') {
-            el.style.overflow = 'visible';
-        }
-        el.style.minWidth = 'max-content';
-    }
-})();
-"""
-
-INJECT_TOKEN_LISTENER_JS = """
-(function() {
-    if (window.__cf_token_listener_injected__) return;
-    window.__cf_token_listener_injected__ = true;
-    window.__cf_turnstile_token__ = '';
-
-    window.addEventListener('message', function(e) {
-        try {
-            var d = e.data;
-            if (!d || typeof d !== 'object') return;
-            if (d.event === 'food') return;
-            var token = d.token || d.response;
-            if (token && token.length > 20) {
-                window.__cf_turnstile_token__ = token;
-                var inputs = document.querySelectorAll(
-                    'input[name="cf-turnstile-response"], input[name="cf_turnstile_response"]'
-                );
-                for (var i = 0; i < inputs.length; i++) {
-                    try {
-                        var nativeSet = Object.getOwnPropertyDescriptor(
-                            HTMLInputElement.prototype, 'value'
-                        ).set;
-                        nativeSet.call(inputs[i], token);
-                        inputs[i].dispatchEvent(new Event('input',  {bubbles: true}));
-                        inputs[i].dispatchEvent(new Event('change', {bubbles: true}));
-                    } catch(err) {
-                        inputs[i].value = token;
-                    }
-                }
-            }
-        } catch(err) {}
-    });
-})();
-"""
-
-READ_CAPTURED_TOKEN_JS = """
-(function(){
-    return window.__cf_turnstile_token__ || '';
-})()
-"""
-
-# 全页面拦截用 -435，登录页 iframe 内嵌用 -130
-def make_coords_js(offset: int) -> str:
-    return """
-(function() {
-    var anchor = document.querySelector('input[name="cf-turnstile-response"]');
-    if (!anchor) return { error: 'no_anchor' };
-
-    var rect = anchor.parentElement.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return { error: 'zero_size' };
-
-    var viewportX = rect.left + (rect.width / 2) - """ + str(offset) + """;
-    var viewportY = rect.top + (rect.height / 2);
-
-    var dot = document.getElementById('sniper-dot') || document.createElement('div');
-    dot.id = 'sniper-dot';
-    dot.style.position = 'fixed';
-    dot.style.left = (viewportX - 5) + 'px';
-    dot.style.top = (viewportY - 5) + 'px';
-    dot.style.width = '10px';
-    dot.style.height = '10px';
-    dot.style.backgroundColor = 'red';
-    dot.style.borderRadius = '50%';
-    dot.style.zIndex = '99999999';
-    dot.style.pointerEvents = 'none';
-    dot.style.boxShadow = '0 0 5px rgba(255,0,0,0.8)';
-    if (!document.getElementById('sniper-dot')) document.body.appendChild(dot);
-
-    return {
-        viewport_x: Math.round(viewportX),
-        viewport_y: Math.round(viewportY),
-        win_x:    window.screenX || 0,
-        win_y:    window.screenY || 0,
-        outer_h:  window.outerHeight,
-        inner_h:  window.innerHeight,
-        outer_w:  window.outerWidth,
-        inner_w:  window.innerWidth
-    };
-})()
-"""
-
-# ============================================================
-#   工具函数
-# ============================================================
-
-def now_str():
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def send_tg(status_text: str, result_text: str):
-    if not TG_TOKEN or not TG_CHAT_ID:
-        print("⚠️ TG未配置，跳过推送")
-        return
-
-    server_display = SERVER_NAME if SERVER_NAME else SERVER_ID
-    lines = [
-        f"🎮 Magma 启动通知",
-        f"🕐 运行时间：{now_str()}",
-        f"🖥 服务器：{server_display}",
-        f"📊 服务器状态: {status_text}",
-        f"🚀 启动结果: {result_text}",
-    ]
-    msg  = "\n".join(lines)
-    url  = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": TG_CHAT_ID,
-        "text":    msg,
-    }).encode()
-    try:
-        req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=15):
-            print("📨 TG推送成功")
-    except Exception as e:
-        print(f"⚠️ TG推送失败：{e}")
-
-
-def cdp_eval(sb, expression: str) -> str:
-    try:
-        result = sb.execute_cdp_cmd("Runtime.evaluate", {
-            "expression": expression,
-            "returnByValue": True
-        })
-        return result.get("result", {}).get("value", "") or ""
-    except Exception as e:
-        print(f"⚠️ cdp_eval 异常：{e}")
-        return ""
-
-
-def xdotool_click(x, y):
-    x, y = int(x), int(y)
-    try:
-        subprocess.run(
-            ["xdotool", "mousemove", str(x), str(y), "click", "1"],
-            check=True, capture_output=True
-        )
-        print("📐 坐标点击成功")
-        return True
-    except subprocess.CalledProcessError as e:
-        print(f"⚠️ xdotool执行异常: {e.stderr.decode().strip()}")
-        return False
-    except Exception as e:
-        print(f"⚠️ xdotool执行异常: {e}")
-        return False
-
-
-# ============================================================
-#   Turnstile 核心函数
-# ============================================================
-
-def check_token(sb) -> bool:
-    try:
-        input_ok = sb.execute_script("""
-            (function(){
-                var input = document.querySelector('input[name="cf-turnstile-response"]');
-                return input && input.value && input.value.length > 20;
-            })()
-        """)
-        if input_ok:
-            return True
-    except Exception:
-        pass
-    try:
-        token = sb.execute_script(READ_CAPTURED_TOKEN_JS)
-        if token and len(token) > 20:
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def get_token_value(sb) -> str:
-    try:
-        token = sb.execute_script(READ_CAPTURED_TOKEN_JS)
-        if token and len(token) > 20:
-            return token
-    except Exception:
-        pass
-    try:
-        token = sb.execute_script("""
-            (function(){
-                var input = document.querySelector('input[name="cf-turnstile-response"]');
-                return (input && input.value) ? input.value : '';
-            })()
-        """)
-        if token and len(token) > 20:
-            return token
-    except Exception:
-        pass
-    return ''
-
-
-def turnstile_exists(sb) -> bool:
-    try:
-        return sb.execute_script(
-            "(function(){ return document.querySelector('input[name=\"cf-turnstile-response\"]') !== null; })()"
-        )
-    except Exception:
-        return False
-
-
-def wait_for_turnstile(sb, timeout=20) -> bool:
-    print("⏳ 等待验证组件...")
-    for _ in range(timeout):
-        if turnstile_exists(sb):
-            print("✅ 验证组件就绪")
-            return True
-        time.sleep(1)
-    print("⚠️ 验证组件未出现，跳过")
-    return False
-
-
-def solve_turnstile(sb, offset: int) -> bool:
-    """
-    offset=435: 全页面 CF 拦截
-    offset=130: 登录页内嵌 iframe
-    """
-    for _ in range(3):
-        sb.execute_script(EXPAND_POPUP_JS)
-        time.sleep(0.5)
-
-    if check_token(sb):
-        print("✅ 验证已自动通过")
-        return True
-
-    sb.execute_script("""
-        var anchor = document.querySelector('input[name="cf-turnstile-response"]');
-        if (anchor && anchor.parentElement) {
-            anchor.parentElement.scrollIntoView({behavior:'smooth', block:'center'});
-        }
-    """)
-    time.sleep(1.5)
-
-    sb.execute_script(INJECT_TOKEN_LISTENER_JS)
-    print("📡 开始监控Cloudflare Turnstile Token...")
-
-    # 坐标计算
-    coords_js = make_coords_js(offset)
-    metrics = None
-    for _ in range(10):
-        result = sb.execute_script(coords_js)
-        if result is None or result.get('error') == 'no_anchor':
-            time.sleep(1)
-            continue
-        if result.get('error') == 'zero_size':
-            print("⚠️ 0x0 无感盾，无需点击")
-            return True
-        metrics = result
-        break
-
-    if metrics is None:
-        print("❌ 验证坐标获取失败")
-        sb.save_screenshot("turnstile_no_coords.png")
-        return False
-
-    vp_x      = metrics['viewport_x']
-    vp_y      = metrics['viewport_y']
-    win_x     = metrics['win_x']
-    win_y     = metrics['win_y']
-    toolbar_h = metrics['outer_h'] - metrics['inner_h']
-    border_left = (metrics['outer_w'] - metrics['inner_w']) / 2 \
-                  if metrics['outer_w'] > metrics['inner_w'] else 0
-    abs_x = int(vp_x + win_x + border_left)
-    abs_y = int(vp_y + win_y + toolbar_h)
-    print("📐 坐标计算完成")
-
-    try:
-        sb.uc_gui_click_x_y(abs_x, abs_y)
-        print("📐 坐标点击成功")
-    except Exception as e:
-        print(f"⚠️ uc_gui点击失败，回退xdotool: {e}")
-        xdotool_click(abs_x, abs_y)
-
-    for _ in range(30):
-        time.sleep(0.5)
-        if check_token(sb):
-            token = get_token_value(sb)
-            print(f"✅ Cloudflare Turnstile 验证通过！token：{token[:50]}...")
-            return True
-
-    print("❌ 人机验证超时")
-    sb.save_screenshot("turnstile_fail.png")
-    return False
-
-
-# ============================================================
-#   登录
-# ============================================================
-
-def do_login(sb) -> bool:
-    print("🔑 打开登录页面...")
-    sb.uc_open_with_reconnect("https://magmanode.com/login", reconnect_time=4)
-    time.sleep(3)
-
-    # 页面级 CF 验证，盲调不插入 JS
-    print("🔒 页面级 Turnstile 验证处理...")
-    try:
-        sb.uc_gui_click_captcha()
-        time.sleep(3)
-    except Exception as e:
-        print(f"ℹ️ 页面级 Turnstile 跳过：{e}")
-    print("🔒 页面级 Turnstile 处理完成")
-
-    try:
-        sb.wait_for_element_visible('#username', timeout=20)
-    except Exception:
-        print("❌ 页面未加载或被 CF 拦截太久")
-        sb.save_screenshot("login_timeout.png")
-        return False
-
-    print("✏️ 填写账号密码...")
-    sb.type('#username', USERNAME)
-    sb.type('#password', PASSWORD)
-
-    # 表单级 CF 验证，同样盲调
-    print("🔒 表单级 Turnstile 验证处理...")
-    time.sleep(3)
-    try:
-        sb.uc_gui_click_captcha()
-        time.sleep(3)
-    except Exception as e:
-        print(f"ℹ️ 表单级 Turnstile 跳过：{e}")
-    print("🔒 表单级 Turnstile 处理完成")
-
-    print("📤 提交登录请求...")
-    try:
-        if sb.is_element_visible('#submit-btn'):
-            sb.click('#submit-btn')
-        else:
-            sb.type('#password', '\n')
-    except Exception as e:
-        print(f"⚠️ 提交表单出错: {e}")
-
-    print("⏳ 等待登录跳转...")
-    for _ in range(30):
-        if "/services" in sb.get_current_url():
-            print("✅ 登录成功！")
-            return True
-        time.sleep(1)
-
-    print("❌ 登录失败")
-    sb.save_screenshot("login_fail.png")
-    return False
-
-
-# ============================================================
-#   处理插屏广告 (Vignette)
-# ============================================================
-
-def handle_vignette_ad(sb):
-    print("📺 检查是否存在 Google Vignette 插屏广告...")
-    time.sleep(3)
-    url = sb.get_current_url()
-
-    if "#google_vignette" in url or sb.is_element_visible('#dismiss-button'):
-        try:
-            if sb.is_element_visible('#dismiss-button'):
-                sb.click('#dismiss-button')
-            elif sb.is_element_visible('.continue-prompt-text'):
-                sb.click('.continue-prompt-text')
-            time.sleep(2)
-            print("✅ 插屏广告已关闭")
-        except Exception:
-            pass
-
-
-# ============================================================
-#   恢复 (Restore) 与 轮询
-# ============================================================
-
-def restore_and_start_server(sb) -> str:
-    server_display = SERVER_NAME if SERVER_NAME else SERVER_ID
-
-    sb.open("https://magmanode.com/services")
-    handle_vignette_ad(sb)
-
-    print("📊 正在读取服务器状态...")
-
-    try:
-        sb.wait_for_element_visible('span.rounded-full', timeout=20)
-    except Exception:
-        print("❌ 等待服务列表超时")
-        sb.save_screenshot("services_timeout.png")
-        return "fail"
-
-    current_status = sb.get_text('span.rounded-full').strip()
-    print(f"ℹ️ 当前服务器状态：{current_status}")
-
-    if current_status.lower() == "online":
-        print(f"✅ 服务器 {server_display} 状态正常（Online）")
-        return do_start_request(sb)
-
-    print("🔍 查找并点击 Restore 按钮...")
-
-    if sb.is_element_present('button[name="restore_server"]'):
-        print("✅ Restore 按钮点击成功")
-        sb.execute_script("""
-            document.querySelector('button[name="restore_server"]').click();
-        """)
-
-        print("⏳ 开始轮询 Restore 状态...")
-        restore_success = False
-        printed_stages = set()
-
-        for i in range(20):
-            time.sleep(2)
-            timestamp = int(time.time() * 1000)
-
-            res = cdp_eval(sb,
-                '(function() {'
-                + 'var xhr = new XMLHttpRequest();'
-                + 'xhr.open("GET", "/api/check_restore_status.php?_t=' + str(timestamp) + '", false);'
-                + 'xhr.send();'
-                + 'return xhr.responseText;'
-                + '})()'
-            )
-
-            if not res:
-                continue
-
-            try:
-                res_data = json.loads(res)
-                msg = res_data.get("message", "").lower()
-                pct = res_data.get("percentage", 0)
-
-                if ("copying" in msg or pct == 75) and "stage_1" not in printed_stages:
-                    print("🔄 Restore 阶段一：复制备份文件")
-                    printed_stages.add("stage_1")
-                elif ("finalizing" in msg or pct == 95) and "stage_2" not in printed_stages:
-                    print("🔄 Restore 阶段二：正在完成服务器恢复...")
-                    printed_stages.add("stage_2")
-                elif "completed" in msg or pct == 100:
-                    if "stage_3" not in printed_stages:
-                        print("🔄 Restore 阶段三：服务器恢复成功完成")
-                        printed_stages.add("stage_3")
-                    restore_success = True
-                    break
-            except Exception:
-                if "100" in res or "success" in res.lower() or "active" in res.lower() or "done" in res.lower():
-                    if "stage_3" not in printed_stages:
-                        print("🔄 Restore 阶段三：服务器恢复成功完成")
-                    restore_success = True
-                    break
-
-        if not restore_success:
-            print("❌ Restore 轮询超时或状态未明。")
-            print("🛑 严格模式：终止流程，不执行启动请求。")
-            sb.save_screenshot("restore_timeout.png")
-            return "fail"
-    else:
-        print(f"✅ 服务器 {server_display} 状态正常（未找到 Restore 按钮），直接尝试开机！")
-
-    return do_start_request(sb)
-
-
-def do_start_request(sb) -> str:
-    print("🚀 发送 Start 启动请求...")
-
-    raw = sb.execute_async_script("""
-        var done = arguments[0];
-        fetch('https://magmanode.com/power3?id=""" + SERVER_ID + """&action=start', {
-            credentials: 'include',
-            headers: {'X-Requested-With': 'XMLHttpRequest'}
-        })
-        .then(function(r){ return r.text(); })
-        .then(function(t){ done(t); })
-        .catch(function(e){ done('ERROR:' + e); });
-    """)
-
-    print(f"📡 启动接口响应：{raw}")
-
-    try:
-        body_json = json.loads(raw)
-        api_status = body_json.get('status', '')
-
-        SUCCESS_STATUSES = {'started', 'already-running', 'starting', 'ok', 'success'}
-        if api_status in SUCCESS_STATUSES:
-            print(f"✅ 服务器启动成功（{api_status}）")
-            return "success"
-        elif api_status == 'queued':
-            print(f"⌛️ 服务器排队中，等待启动")
-            return "queued"
-        else:
-            print(f"❌ 服务器启动失败（status={api_status}）")
-            sb.save_screenshot("start_fail.png")
-            return "fail"
-    except Exception as e:
-        print(f"❌ 解析响应异常：{e}，原始响应：{raw}")
-        sb.save_screenshot("start_error.png")
-        return "fail"
-
-
-# ============================================================
-#   主流程
-# ============================================================
-
-def main():
-    if not USERNAME or not PASSWORD or not SERVER_ID:
-        print("❌ 未配置 MAGMA_ACCOUNT 环境变量，退出。")
-        return
-
-    with SB(uc=True, test=True, proxy=LOCAL_PROXY) as sb:
-        print("🔧 启动浏览器...")
-        print("🚀 浏览器就绪！")
-
-        print("🌐 验证出口IP...")
-        try:
-            sb.open("https://api.ipify.org/?format=json")
-            ip_text = sb.get_text('body')
-            ip_text = re.sub(r'\s+', ' ', ip_text).strip()
-            ip_text = re.sub(r'(\d+\.\d+\.\d+\.)\d+', r'\1xx', ip_text)
-            print(f"✅ 出口IP确认：{ip_text}")
-        except Exception:
-            print("⚠️ IP验证超时，跳过")
-
-        if not do_login(sb):
-            print("📊 任务结果：❌ 失败")
-            send_tg("🔴 Offline/Error", "❌ 登录失败")
-            return
-
-        result = restore_and_start_server(sb)
-
-        if result == "success":
-            print("📊 任务结果：✅ 成功")
-            send_tg("🟢 Starting", "✅ 成功")
-        elif result == "queued":
-            print("📊 任务结果：⌛️ 等待启动")
-            send_tg("🟡 Queued", "⌛️ 等待启动")
-        else:
-            print("📊 任务结果：❌ 失败")
-            send_tg("🔴 Stopped/Error", "❌ 失败")
-
-        print("🎉 任务完成")
-
-
-if __name__ == "__main__":
-    main()
+name: Magma-Start
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run_magma_start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 📥 下载私库脚本
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/ActionNode-Start-Private
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private
+
+      - name: 📂 移动脚本到工作目录
+        run: mv private/magma_start.py magma_start.py
+
+      - name: 🐍 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: 🛠️ 安装系统依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            google-chrome-stable \
+            xvfb \
+            x11-utils \
+            scrot
+
+      - name: 🐍 安装 Python 依赖
+        run: |
+          pip install seleniumbase
+          seleniumbase install chromedriver
+
+      - name: 🛡️ 启动 GOST 代理转发
+        if: ${{ env.GOST_PROXY != '' }}
+        env:
+          GOST_PROXY: ${{ secrets.GOST_PROXY }}
+        run: |
+          VERSION=$(curl -s https://api.github.com/repos/ginuerzh/gost/releases/latest \
+            | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
+          echo "📦 GOST 版本: $VERSION"
+          wget -q "https://github.com/ginuerzh/gost/releases/download/v${VERSION}/gost_${VERSION}_linux_amd64.tar.gz"
+          tar -xzf "gost_${VERSION}_linux_amd64.tar.gz"
+          chmod +x gost
+          nohup ./gost -L http://:8080 -F "$GOST_PROXY" > gost.log 2>&1 &
+          sleep 3
+          IP=$(curl -s -x http://127.0.0.1:8080 https://api.ipify.org)
+          IP_MASKED=$(echo "$IP" | sed 's/\([0-9]*\.[0-9]*\.[0-9]*\.\)[0-9]*/\1xxx/')
+          echo "✅ GOST 已启动，出口IP：$IP_MASKED"
+
+      - name: 🚀 运行启动脚本
+        env:
+          PYTHONIOENCODING: utf-8
+          MAGMA_ACCOUNT: ${{ secrets.MAGMA_ACCOUNT }}
+          GOST_PROXY: ${{ secrets.GOST_PROXY }}
+          TG_BOT: ${{ secrets.TG_BOT }}
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python magma_start.py
+
+      - name: 📸 上传调试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots-${{ github.run_id }}
+          path: "*.png"
+          retention-days: 3
